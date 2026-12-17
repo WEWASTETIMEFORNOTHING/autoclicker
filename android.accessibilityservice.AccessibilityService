@@ -1,0 +1,305 @@
+package com.minimal.autoclicker
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.res.Configuration
+import android.graphics.Color
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.graphics.drawable.GradientDrawable
+import android.provider.Settings
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+import android.widget.ImageButton
+import android.widget.LinearLayout
+import android.widget.TextView
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+class AutoClickerService : AccessibilityService() {
+private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+private var clickJob: Job? = null
+private var windowManager: WindowManager? = null
+private var controlPanelView: View? = null
+private var targetMarkerView: View? = null
+private var targetMarkerParams: WindowManager.LayoutParams? = null
+private var playPauseBtn: ImageButton? = null
+private var statusBadge: TextView? = null
+override fun onServiceConnected() {
+super.onServiceConnected()
+instance = this
+windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+ClickerState.update { it.copy(isServiceConnected = true) }
+}
+override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+}
+override fun onInterrupt() {
+stopClicking()
+}
+override fun onDestroy() {
+stopClicking()
+hideOverlay()
+ClickerState.update {
+it.copy(isServiceConnected = false, isOverlayVisible = false, isClicking = false)
+}
+serviceScope.cancel()
+instance = null
+super.onDestroy()
+}
+fun toggleClicking() {
+if (ClickerState.state.value.isClicking) {
+stopClicking()
+} else {
+startClicking()
+}
+}
+fun startClicking() {
+val current = ClickerState.state.value
+if (current.isClicking) return
+if (!current.isInfinite && current.performedClicks >= current.maxClicks) {
+ClickerState.resetCounter()
+}
+ClickerState.update { it.copy(isClicking = true) }
+setMarkerTouchable(false)
+updateOverlayControls()
+clickJob = serviceScope.launch {
+while (isActive) {
+val cfg = ClickerState.state.value
+if (!cfg.isClicking) break
+if (!cfg.isInfinite && cfg.performedClicks >= cfg.maxClicks) {
+stopClicking()
+break
+}
+performTap(cfg.targetX, cfg.targetY)
+ClickerState.update { it.copy(performedClicks = it.performedClicks + 1) }
+updateOverlayControls()
+delay(cfg.intervalMs.coerceIn(10L, 10_000L))
+}
+}
+}
+fun stopClicking() {
+clickJob?.cancel()
+clickJob = null
+ClickerState.update { it.copy(isClicking = false) }
+setMarkerTouchable(true)
+updateOverlayControls()
+}
+private fun performTap(x: Float, y: Float) {
+val path = Path().apply {
+moveTo(x, y)
+}
+val gesture = GestureDescription.Builder()
+.addStroke(GestureDescription.StrokeDescription(path, 0, 20))
+.build()
+dispatchGesture(gesture, null, null)
+}
+private fun setMarkerTouchable(touchable: Boolean) {
+val marker = targetMarkerView ?: return
+val params = targetMarkerParams ?: return
+if (touchable) {
+params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+marker.alpha = 1f
+} else {
+params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+marker.alpha = 0.45f
+}
+try {
+windowManager?.updateViewLayout(marker, params)
+} catch (_: Exception) {
+}
+}
+fun showOverlay() {
+if (!Settings.canDrawOverlays(this)) return
+if (controlPanelView != null) return
+createTargetMarker()
+createControlPanel()
+ClickerState.update { it.copy(isOverlayVisible = true) }
+}
+fun hideOverlay() {
+stopClicking()
+try {
+targetMarkerView?.let { windowManager?.removeView(it) }
+controlPanelView?.let { windowManager?.removeView(it) }
+} catch (_: Exception) {
+} finally {
+targetMarkerView = null
+targetMarkerParams = null
+controlPanelView = null
+playPauseBtn = null
+statusBadge = null
+ClickerState.update { it.copy(isOverlayVisible = false) }
+}
+}
+@SuppressLint("ClickableViewAccessibility")
+private fun createTargetMarker() {
+val sizePx = dp(44)
+val marker = View(this).apply {
+background = GradientDrawable().apply {
+shape = GradientDrawable.OVAL
+setColor(Color.parseColor("#334A90E2"))
+setStroke(dp(3), Color.parseColor("#FF4A90E2"))
+}
+}
+val params = WindowManager.LayoutParams(
+sizePx,
+sizePx,
+WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+PixelFormat.TRANSLUCENT
+).apply {
+gravity = Gravity.TOP or Gravity.START
+x = (ClickerState.state.value.targetX - sizePx / 2f).toInt()
+y = (ClickerState.state.value.targetY - sizePx / 2f).toInt()
+}
+var initialX = 0
+var initialY = 0
+var touchX = 0f
+var touchY = 0f
+marker.setOnTouchListener { _, event ->
+when (event.action) {
+MotionEvent.ACTION_DOWN -> {
+initialX = params.x
+initialY = params.y
+touchX = event.rawX
+touchY = event.rawY
+true
+}
+MotionEvent.ACTION_MOVE -> {
+params.x = initialX + (event.rawX - touchX).toInt()
+params.y = initialY + (event.rawY - touchY).toInt()
+windowManager?.updateViewLayout(marker, params)
+ClickerState.update {
+it.copy(
+targetX = params.x + sizePx / 2f,
+targetY = params.y + sizePx / 2f
+)
+}
+true
+}
+else -> false
+}
+}
+targetMarkerView = marker
+targetMarkerParams = params
+windowManager?.addView(marker, params)
+}
+@SuppressLint("ClickableViewAccessibility")
+private fun createControlPanel() {
+val isDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+Configuration.UI_MODE_NIGHT_YES
+val bgColor = if (isDark) Color.parseColor("#E61C1C1E") else Color.parseColor("#E6FFFFFF")
+val iconColor = if (isDark) Color.WHITE else Color.parseColor("#1C1C1E")
+val container = LinearLayout(this).apply {
+orientation = LinearLayout.HORIZONTAL
+gravity = Gravity.CENTER_VERTICAL
+setPadding(dp(12), dp(8), dp(12), dp(8))
+background = GradientDrawable().apply {
+cornerRadius = dp(24).toFloat()
+setColor(bgColor)
+setStroke(dp(1), if (isDark) Color.parseColor("#33FFFFFF") else Color.parseColor("#1A000000"))
+}
+elevation = dp(8).toFloat()
+}
+val playBtn = ImageButton(this).apply {
+setImageResource(android.R.drawable.ic_media_play)
+setColorFilter(iconColor)
+background = null
+setPadding(dp(8), dp(8), dp(8), dp(8))
+setOnClickListener { toggleClicking() }
+}
+val targetBtn = ImageButton(this).apply {
+setImageResource(android.R.drawable.ic_menu_mylocation)
+setColorFilter(iconColor)
+background = null
+setPadding(dp(8), dp(8), dp(8), dp(8))
+setOnClickListener {
+targetMarkerView?.let { marker ->
+marker.visibility = if (marker.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+}
+}
+}
+val badge = TextView(this).apply {
+text = ClickerState.state.value.performedClicks.toString()
+setTextColor(iconColor)
+setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+setPadding(dp(8), 0, dp(8), 0)
+}
+val closeBtn = ImageButton(this).apply {
+setImageResource(android.R.drawable.ic_menu_close_clear_cancel)
+setColorFilter(Color.parseColor("#E53935"))
+background = null
+setPadding(dp(8), dp(8), dp(8), dp(8))
+setOnClickListener { hideOverlay() }
+}
+container.addView(playBtn)
+container.addView(targetBtn)
+container.addView(badge)
+container.addView(closeBtn)
+val params = WindowManager.LayoutParams(
+WindowManager.LayoutParams.WRAP_CONTENT,
+WindowManager.LayoutParams.WRAP_CONTENT,
+WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+PixelFormat.TRANSLUCENT
+).apply {
+gravity = Gravity.TOP or Gravity.START
+x = dp(24)
+y = dp(180)
+}
+var initialX = 0
+var initialY = 0
+var touchX = 0f
+var touchY = 0f
+container.setOnTouchListener { _, event ->
+when (event.action) {
+MotionEvent.ACTION_DOWN -> {
+initialX = params.x
+initialY = params.y
+touchX = event.rawX
+touchY = event.rawY
+false
+}
+MotionEvent.ACTION_MOVE -> {
+params.x = initialX + (event.rawX - touchX).toInt()
+params.y = initialY + (event.rawY - touchY).toInt()
+windowManager?.updateViewLayout(container, params)
+true
+}
+else -> false
+}
+}
+playPauseBtn = playBtn
+statusBadge = badge
+controlPanelView = container
+windowManager?.addView(container, params)
+}
+private fun updateOverlayControls() {
+val state = ClickerState.state.value
+playPauseBtn?.setImageResource(
+if (state.isClicking) android.R.drawable.ic_media_pause
+else android.R.drawable.ic_media_play
+)
+statusBadge?.text = state.performedClicks.toString()
+}
+private fun dp(value: Int): Int {
+return TypedValue.applyDimension(
+TypedValue.COMPLEX_UNIT_DIP,
+value.toFloat(),
+resources.displayMetrics
+).toInt()
+}
+companion object {
+var instance: AutoClickerService? = null
+private set
+}
+}
