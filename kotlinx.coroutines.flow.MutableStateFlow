@@ -1,0 +1,25 @@
+package com.minimal.autoclicker
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+data class ClickerConfig(
+val isServiceConnected: Boolean = false,
+val isOverlayVisible: Boolean = false,
+val isClicking: Boolean = false,
+val intervalMs: Long = 500L,
+val isInfinite: Boolean = true,
+val maxClicks: Int = 100,
+val performedClicks: Int = 0,
+val targetX: Float = 540f,
+val targetY: Float = 1200f
+)
+object ClickerState {
+private val _state = MutableStateFlow(ClickerConfig())
+val state: StateFlow<ClickerConfig> = _state.asStateFlow()
+fun update(transform: (ClickerConfig) -> ClickerConfig) {
+_state.value = transform(_state.value)
+}
+fun resetCounter() {
+update { it.copy(performedClicks = 0) }
+}
+}
